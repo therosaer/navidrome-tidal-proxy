@@ -36,6 +36,8 @@ TID_RE = re.compile(r"^tidal-(track|album|artist|playlist)-[A-Za-z0-9_-]{1,64}$"
 KIND_FOR = {"stream": "track", "download": "track", "getSong": "track", "getAlbum": "album", "getArtist": "artist",
             "getPlaylist": "playlist", "getArtistInfo2": "artist", "getArtistInfo": "artist",
             "getAlbumInfo2": "album", "getAlbumInfo": "album", "getSimilarSongs2": "track", "getSimilarSongs": "track", "getLyricsBySongId": "track"}
+MAX_BODY = 10 * 1024 * 1024  # bytes read into memory per request; larger bodies get HTTP 413
+MAX_TRACKED = 1000  # distinct client IPs / credential sets remembered for throttling and auth caching
 MAX_FAILS, FAIL_WINDOW = 10, 300  # failed logins per client IP per window before Tidal calls are refused
 _SECRET = re.compile(r"(?<=[?&])(p|t|s|apiKey|password)=[^&\s]*")
 
@@ -107,9 +109,29 @@ def _existing(path: str) -> Path:
     return p
 
 
-def _trim(d: dict, n: int = 1000) -> None:
-    if len(d) > n:
-        d.clear()
+def _trim(d: dict, n: int = MAX_TRACKED) -> None:
+    """Keep a cache bounded by dropping the oldest entries (dicts keep insertion order), never everything at once."""
+    while len(d) > n:
+        del d[next(iter(d))]
+
+
+async def _read_body(request: Request) -> bytes | None:
+    """Read the request body, or None when it exceeds MAX_BODY (checked before and while reading)."""
+    try:
+        if int(request.headers.get("content-length") or 0) > MAX_BODY:
+            return None
+    except ValueError:
+        return None
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > MAX_BODY:
+            return None
+    return bytes(buf)
+
+
+def _too_large() -> Response:
+    return Response("Request body too large", status_code=413, media_type="text/plain")
 
 
 def make_app(navidrome_url: str, backend: Backend, *, mode: str = "merge", stream_mode: str = "redirect",
@@ -173,11 +195,12 @@ def make_app(navidrome_url: str, backend: Backend, *, mode: str = "merge", strea
         except Exception:
             good = False
         if good:
-            _trim(auth_cache)
             auth_cache[key] = now + 60
+            _trim(auth_cache)
         else:
-            _trim(fails)
+            fails.pop(ip, None)  # re-insert so recently active IPs are evicted last
             fails[ip] = [*recent, now]
+            _trim(fails)
         return good
 
     async def local_json(name: str, params) -> dict | None:
@@ -532,11 +555,20 @@ def make_app(navidrome_url: str, backend: Backend, *, mode: str = "merge", strea
     @app.api_route("/rest/{endpoint:path}", methods=["GET", "POST", "HEAD"])
     async def rest(endpoint: str, request: Request):
         name = endpoint.removesuffix(".view")
-        body = await request.body()
-        is_form = bool(body) and "form" in request.headers.get("content-type", "")
+        body = await _read_body(request)
+        if body is None:
+            return _too_large()
+        is_form = bool(body) and "form" in request.headers.get("content-type", "").lower()
         params = list(request.query_params.multi_items())
         if is_form:
             params += parse_qsl(body.decode("utf-8", "replace"))
+        if allowed:  # only the allowlist can be fooled by auth params that Navidrome reads differently
+            seen = [k for k, _ in params if k in AUTH_KEYS]
+            ks = set(seen)
+            if (len(seen) != len(ks)  # repeated u/p/t/s/apiKey: allowlist and Navidrome could read different values
+                    or ("apiKey" in ks and "u" in ks)  # mixed mechanisms: u (allowlisted) vs apiKey (authenticates)
+                    or ("p" in ks and ks & {"t", "s"})):
+                return render(dict(params).get("f"), failed(10, "Conflicting authentication parameters"))
         m = mode if user_ok(params) else "off"  # users outside TIDAL_USERS only ever see Navidrome
         resp = None
         if name in ("search3", "search2"):
@@ -565,6 +597,9 @@ def make_app(navidrome_url: str, backend: Backend, *, mode: str = "merge", strea
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"])
     async def passthrough(path: str, request: Request):
-        return await forward(request, "/" + path, list(request.query_params.multi_items()), await request.body())
+        body = await _read_body(request)
+        if body is None:
+            return _too_large()
+        return await forward(request, "/" + path, list(request.query_params.multi_items()), body)
 
     return app

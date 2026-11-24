@@ -116,6 +116,7 @@ All settings are environment variables (see [`.env.example`](.env.example)).
 | `TIDAL_USERS` | empty | Comma-separated Navidrome usernames allowed to use Tidal (empty = every valid Navidrome user) |
 | `LIBRARY_DIR` / `SAVE_ON_STAR` | empty / `0` | Opt-in save-to-library, see below |
 | `SAVE_MIN_FREE_GB` / `MAX_SAVE_TRACKS` | `5` / `200` | Stop saving below this much free space; cap tracks saved per star |
+| `TRUSTED_PROXIES` | `127.0.0.1,::1` (falls back to `FORWARDED_ALLOW_IPS`) | Comma-separated IPs or CIDR ranges of your reverse proxy whose `X-Forwarded-For` is trusted, so the login throttle sees real client IPs. In Docker use the proxy container's IP or the bridge subnet (e.g. `172.18.0.0/16`). Don't use `*` |
 | `LOG_LEVEL` | `INFO` | Python log level |
 | `PUID` / `PGID` | `1000` / `1000` | Docker only: user and group the app runs as (see [Docker](#docker)) |
 
